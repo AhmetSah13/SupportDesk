@@ -59,6 +59,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm build:shared
+      - run: pnpm --filter @supportdesk/api prisma:generate
       - name: Generate an ephemeral JWT secret
         run: echo "JWT_ACCESS_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
       - name: Start the full stack (builds the API and web images)
