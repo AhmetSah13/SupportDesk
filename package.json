@@ -1,0 +1,26 @@
+{
+  "name": "supportdesk",
+  "private": true,
+  "packageManager": "pnpm@12.28.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "db:up": "docker compose up -d --wait",
+    "db:down": "docker compose down",
+    "build:shared": "pnpm --filter @supportdesk/shared build",
+    "dev:api": "pnpm --filter @supportdesk/api dev",
+    "dev:web": "pnpm --filter @supportdesk/web dev",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "verify:api": "node --test scripts/verify-phase1.test.mjs",
+    "verify:phase2": "node --test scripts/verify-phase2.test.mjs",
+    "verify:phase3": "node --test scripts/verify-phase3.test.mjs",
+    "test": "pnpm -r --if-present test",
+    "test:int": "pnpm --filter @supportdesk/api test:int",
+    "test:e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2"
+  }
+}

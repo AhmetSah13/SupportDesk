@@ -1,0 +1,178 @@
+# Local infrastructure for SupportDesk. Isolated project name, volumes and
+# loopback-only ports so it does not collide with other local projects.
+# Credentials below are local development defaults, not secrets.
+#
+# `pnpm db:up` starts the backing services only. The application containers
+# (migrate, api, web) belong to the "app" profile:
+#   JWT_ACCESS_SECRET=<32+ chars> docker compose --profile app up -d --build --wait
+name: supportdesk
+
+services:
+  postgres:
+    image: postgres:17.12-alpine
+    container_name: supportdesk-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-supportdesk}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-supportdesk_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-supportdesk}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-55432}:5432"
+    volumes:
+      - supportdesk_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Knowledge base articles (Phase 3).
+  mongo:
+    image: mongo:8.0.40-noble
+    container_name: supportdesk-mongo
+    ports:
+      - "127.0.0.1:${MONGO_PORT:-57017}:27017"
+    volumes:
+      - supportdesk_mongodata:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Cache, rate limiting and BullMQ queues (Phase 3).
+  redis:
+    image: redis:8.4.9-alpine
+    container_name: supportdesk-redis
+    # noeviction is required by BullMQ (queue keys must never be evicted).
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-56379}:6379"
+    volumes:
+      - supportdesk_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Local SMTP sink with a web UI for checking notification emails (Phase 3).
+  mailpit:
+    image: axllent/mailpit:v1.34.1
+    container_name: supportdesk-mailpit
+    ports:
+      - "127.0.0.1:${MAILPIT_SMTP_PORT:-51025}:1025"
+      - "127.0.0.1:${MAILPIT_UI_PORT:-58025}:8025"
+
+  # S3-compatible object storage for ticket attachments (Phase 3).
+  s3:
+    image: rustfs/rustfs:1.0.7
+    container_name: supportdesk-s3
+    environment:
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY_ID:-supportdesk}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_ACCESS_KEY:-supportdesk_dev_secret}
+    ports:
+      - "127.0.0.1:${S3_PORT:-59000}:9000"
+      - "127.0.0.1:${S3_CONSOLE_PORT:-59001}:9001"
+    volumes:
+      - supportdesk_s3data:/data
+
+  # One-shot: creates the private attachments bucket (idempotent).
+  s3-init:
+    image: amazon/aws-cli:2.27.0
+    container_name: supportdesk-s3-init
+    depends_on:
+      - s3
+    environment:
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-supportdesk}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-supportdesk_dev_secret}
+      AWS_DEFAULT_REGION: us-east-1
+      BUCKET: ${S3_BUCKET:-supportdesk-attachments}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        for i in $$(seq 1 30); do
+          aws --endpoint-url http://s3:9000 s3api head-bucket --bucket "$$BUCKET" 2>/dev/null && exit 0
+          aws --endpoint-url http://s3:9000 s3api create-bucket --bucket "$$BUCKET" && exit 0
+          sleep 2
+        done
+        exit 1
+    restart: "no"
+
+  # ---- Application (profile "app") ----
+  # One-shot schema migration; the API starts only after it succeeds.
+  migrate:
+    profiles: [app]
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+      target: migrate
+    image: supportdesk-migrate:local
+    container_name: supportdesk-migrate
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-supportdesk}:${POSTGRES_PASSWORD:-supportdesk_dev_password}@postgres:5432/${POSTGRES_DB:-supportdesk}?schema=public
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    profiles: [app]
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+      target: runtime
+    image: supportdesk-api:local
+    container_name: supportdesk-api
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-supportdesk}:${POSTGRES_PASSWORD:-supportdesk_dev_password}@postgres:5432/${POSTGRES_DB:-supportdesk}?schema=public
+      # No default on purpose: the API refuses to start without a 32+ character secret.
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-}
+      WEB_ORIGIN: http://localhost:${WEB_PORT:-3100}
+      COOKIE_SECURE: "false" # plain HTTP on localhost; set "true" behind TLS
+      MONGODB_URI: mongodb://mongo:27017/supportdesk
+      REDIS_URL: redis://redis:6379
+      SMTP_HOST: mailpit
+      SMTP_PORT: "1025"
+      S3_ENDPOINT: http://s3:9000
+      S3_BUCKET: ${S3_BUCKET:-supportdesk-attachments}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-supportdesk}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-supportdesk_dev_secret}
+    ports:
+      - "127.0.0.1:${API_PORT:-4100}:4100"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      s3-init:
+        condition: service_completed_successfully
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+    restart: unless-stopped
+
+  web:
+    profiles: [app]
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        API_ORIGIN: http://api:4100
+        NEXT_PUBLIC_REALTIME_URL: http://localhost:${API_PORT:-4100}
+    image: supportdesk-web:local
+    container_name: supportdesk-web
+    environment:
+      API_ORIGIN: http://api:4100
+    ports:
+      - "127.0.0.1:${WEB_PORT:-3100}:3100"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  supportdesk_pgdata:
+  supportdesk_mongodata:
+  supportdesk_redisdata:
+  supportdesk_s3data:

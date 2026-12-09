@@ -1,0 +1,167 @@
+// SupportDesk — Phase 1 schema.
+//
+// Tenant isolation at the database level: tickets and messages reference
+// memberships and tickets through composite foreign keys that include
+// organizationId, so a row can never point at a membership or ticket that
+// belongs to another organization. Postgres MATCH SIMPLE semantics skip the
+// check when the optional assigneeMembershipId is NULL.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  OWNER
+  ADMIN
+  AGENT
+  CUSTOMER
+}
+
+enum TicketStatus {
+  OPEN
+  IN_PROGRESS
+  RESOLVED
+  CLOSED
+}
+
+enum TicketPriority {
+  LOW
+  MEDIUM
+  HIGH
+  URGENT
+}
+
+model User {
+  id           String   @id @default(uuid()) @db.Uuid
+  email        String   @unique
+  name         String
+  passwordHash String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  memberships   Membership[]
+  refreshTokens RefreshToken[]
+}
+
+model RefreshToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @db.Uuid
+  // SHA-256 of the opaque token; the raw token only exists in the client cookie.
+  tokenHash String    @unique
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model Organization {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String
+  slug      String   @unique
+  // Per-organization ticket counter used to assign human-friendly numbers.
+  ticketSeq Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  memberships Membership[]
+  tickets     Ticket[]
+  attachments Attachment[]
+}
+
+model Membership {
+  id             String   @id @default(uuid()) @db.Uuid
+  userId         String   @db.Uuid
+  organizationId String   @db.Uuid
+  role           Role
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  requestedTickets Ticket[]  @relation("TicketRequester")
+  assignedTickets  Ticket[]  @relation("TicketAssignee")
+  messages         Message[]
+  attachments      Attachment[]
+
+  @@unique([userId, organizationId])
+  // Target of the composite tenant-safe foreign keys.
+  @@unique([id, organizationId])
+  @@index([organizationId])
+}
+
+model Ticket {
+  id                    String         @id @default(uuid()) @db.Uuid
+  organizationId        String         @db.Uuid
+  number                Int
+  title                 String
+  description           String
+  status                TicketStatus   @default(OPEN)
+  priority              TicketPriority @default(MEDIUM)
+  requesterMembershipId String         @db.Uuid
+  // Always update this scalar directly (never relation disconnect), since the
+  // composite relation shares organizationId with the requester relation.
+  assigneeMembershipId  String?        @db.Uuid
+  // Set when the ticket moves to RESOLVED/CLOSED, cleared when reopened.
+  resolvedAt            DateTime?
+  // Set once by the periodic SLA check when an open ticket passes its deadline.
+  slaBreachedAt         DateTime?
+  createdAt            DateTime       @default(now())
+  updatedAt             DateTime       @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  requester    Membership   @relation("TicketRequester", fields: [requesterMembershipId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  assignee     Membership?  @relation("TicketAssignee", fields: [assigneeMembershipId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  messages     Message[]
+  attachments  Attachment[]
+
+  @@unique([organizationId, number])
+  @@unique([id, organizationId])
+  @@index([organizationId, status])
+  @@index([organizationId, createdAt])
+  @@index([assigneeMembershipId])
+}
+
+model Message {
+  id                 String   @id @default(uuid()) @db.Uuid
+  organizationId     String   @db.Uuid
+  ticketId           String   @db.Uuid
+  authorMembershipId String   @db.Uuid
+  body               String
+  createdAt          DateTime @default(now())
+
+  ticket Ticket     @relation(fields: [ticketId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  author Membership @relation(fields: [authorMembershipId, organizationId], references: [id, organizationId], onDelete: Restrict)
+
+  @@index([ticketId, createdAt])
+}
+
+// Phase 3: metadata of a private ticket attachment. The file itself lives in
+// S3-compatible storage under storageKey, which is generated server-side and
+// never derived from the client file name.
+model Attachment {
+  id                   String   @id @default(uuid()) @db.Uuid
+  organizationId       String   @db.Uuid
+  ticketId             String   @db.Uuid
+  uploaderMembershipId String   @db.Uuid
+  fileName             String
+  contentType          String
+  size                 Int
+  storageKey           String   @unique
+  createdAt            DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  ticket       Ticket       @relation(fields: [ticketId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  uploader     Membership   @relation(fields: [uploaderMembershipId, organizationId], references: [id, organizationId], onDelete: Restrict)
+
+  @@index([ticketId, createdAt])
+}

@@ -1,0 +1,17 @@
+node_modules/
+dist/
+.next/
+next-env.d.ts
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+apps/api/src/generated/
+coverage/
+.playwright-mcp/
+test-results/
+playwright-report/
+# Local AI tool metadata (generated; not project source)
+.claude/
+CLAUDE.local.md
+apps/web/AGENTS.md

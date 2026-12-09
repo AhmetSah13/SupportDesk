@@ -1,0 +1,18 @@
+# Non-secret settings. host.docker.internal reaches services published on the
+# host by Docker Compose (Docker Desktop); adjust for other clusters.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: supportdesk-config
+data:
+  PORT: "4100"
+  WEB_ORIGIN: http://localhost:3100
+  COOKIE_SECURE: "false"
+  MONGODB_URI: mongodb://host.docker.internal:57017/supportdesk
+  REDIS_URL: redis://host.docker.internal:56379
+  SMTP_HOST: host.docker.internal
+  SMTP_PORT: "51025"
+  S3_ENDPOINT: http://host.docker.internal:59000
+  S3_BUCKET: supportdesk-attachments
+  S3_REGION: us-east-1
+  API_ORIGIN: http://api:4100

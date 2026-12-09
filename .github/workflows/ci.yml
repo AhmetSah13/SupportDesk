@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '24'
+
+jobs:
+  # Fast checks that need no services.
+  checks:
+    name: Typecheck, build, unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4 # version from package.json "packageManager"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build:shared
+      - run: pnpm typecheck
+      - run: pnpm build
+      - name: Unit tests (Jest, Vitest)
+        run: pnpm test
+      - name: Terraform fmt / validate
+        working-directory: infra/terraform
+        run: |
+          docker run --rm -v "$PWD:/tf" -w /tf hashicorp/terraform:1.17.3 fmt -check -recursive
+          docker run --rm -v "$PWD:/tf" -w /tf --entrypoint sh hashicorp/terraform:1.17.3 \
+            -c "terraform init -backend=false -input=false >/dev/null && terraform validate"
+
+  # Integration (Supertest + Socket.IO) and E2E (Playwright) against the
+  # Docker Compose stack: backing services plus the production API/web images.
+  integration:
+    name: Integration and E2E tests
+    runs-on: ubuntu-latest
+    needs: checks
+    env:
+      DATABASE_URL: postgresql://supportdesk:supportdesk_dev_password@127.0.0.1:55432/supportdesk?schema=public
+      S3_ACCESS_KEY_ID: supportdesk
+      S3_SECRET_ACCESS_KEY: supportdesk_dev_secret
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build:shared
+      - name: Generate an ephemeral JWT secret
+        run: echo "JWT_ACCESS_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+      - name: Start the full stack (builds the API and web images)
+        run: docker compose --profile app up -d --build --wait
+      - name: Integration tests (Jest + Supertest)
+        run: pnpm test:int
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: E2E tests (Playwright)
+        run: pnpm test:e2e
+      - name: Compose logs on failure
+        if: failure()
+        run: docker compose --profile app logs --no-color --tail 200
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-report
+          path: playwright-report
+          retention-days: 7
